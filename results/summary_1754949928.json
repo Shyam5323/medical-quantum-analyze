@@ -1,0 +1,129 @@
+{
+  "pca_analysis": {
+    "n_features": [
+      2,
+      4,
+      8,
+      16
+    ],
+    "classical_svm": [
+      0.875,
+      0.7,
+      0.625,
+      0.625
+    ],
+    "qsvc": [
+      NaN,
+      NaN,
+      NaN,
+      NaN
+    ],
+    "explained_variance": [
+      0.4780571598305142,
+      0.61145964099633,
+      0.7523409381775004,
+      0.8419794351429197
+    ]
+  },
+  "noise_analysis": {
+    "noise_level": [
+      0,
+      0.001,
+      0.005,
+      0.01
+    ],
+    "qsvc_accuracy": [
+      NaN,
+      NaN,
+      NaN,
+      NaN
+    ],
+    "vqc_accuracy": [
+      NaN,
+      NaN,
+      NaN,
+      NaN
+    ]
+  },
+  "barren_plateau": {
+    "reps": [
+      1,
+      2,
+      3
+    ],
+    "final_loss": [
+      0,
+      0,
+      0
+    ],
+    "convergence_speed": [
+      50,
+      50,
+      50
+    ]
+  },
+  "feature_map_comparison": [
+    {
+      "feature_map": "ZFeatureMap",
+      "reps": 1,
+      "accuracy": NaN
+    },
+    {
+      "feature_map": "ZFeatureMap",
+      "reps": 2,
+      "accuracy": NaN
+    },
+    {
+      "feature_map": "ZZFeatureMap",
+      "reps": 1,
+      "accuracy": NaN
+    },
+    {
+      "feature_map": "ZZFeatureMap",
+      "reps": 2,
+      "accuracy": NaN
+    },
+    {
+      "feature_map": "ZZFeatureMap_full",
+      "reps": 1,
+      "accuracy": NaN
+    },
+    {
+      "feature_map": "ZZFeatureMap_full",
+      "reps": 2,
+      "accuracy": NaN
+    },
+    {
+      "feature_map": "PauliFeatureMap",
+      "reps": 1,
+      "accuracy": NaN
+    },
+    {
+      "feature_map": "PauliFeatureMap",
+      "reps": 2,
+      "accuracy": NaN
+    }
+  ],
+  "comprehensive_comparison": [
+    {
+      "dataset": "breastmnist",
+      "Classical_SVM": 0.75,
+      "Random_Forest": 0.7,
+      "Neural_Network": 0.725,
+      "QSVC_Ideal": NaN,
+      "QSVC_Noisy": NaN,
+      "VQC": NaN,
+      "QSVC_Transfer": NaN
+    },
+    {
+      "dataset": "pneumoniamnist",
+      "Classical_SVM": 0.65,
+      "Random_Forest": 0.825,
+      "Neural_Network": 0.8,
+      "QSVC_Ideal": NaN,
+      "QSVC_Noisy": NaN,
+      "VQC": NaN,
+      "QSVC_Transfer": NaN
+    }
+  ]
+}
