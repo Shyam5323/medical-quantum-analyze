@@ -19,7 +19,10 @@ import logging
 from typing import Dict, Any
 
 import numpy as np
-import matplotlib.pyplot as plt
+import matplotlib
+# Use a non-interactive backend to avoid Tkinter mainloop errors in CLI runs
+matplotlib.use('Agg')
+from matplotlib import pyplot as plt
 import seaborn as sns
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
@@ -32,6 +35,9 @@ import pandas as pd
 from tqdm import tqdm
 import warnings
 warnings.filterwarnings('ignore')
+
+# Global flag: set True to show figures interactively (requires a GUI backend)
+SHOW_PLOTS = False
 
 # Qiskit imports (updated for Qiskit 2.0+ compatibility)
 # Qiskit core
@@ -90,6 +96,23 @@ try:
 except Exception as e:
     print(f"Warning: Failed to import SamplerQNN/EstimatorQNN: {e}")
     SamplerQNN = EstimatorQNN = None
+
+# Classifier wrappers (fallback when VQC is unavailable or fails)
+try:
+    from qiskit_machine_learning.algorithms.classifiers import NeuralNetworkClassifier
+except Exception:
+    try:
+        from qiskit_machine_learning.algorithms import NeuralNetworkClassifier  # older path
+    except Exception as e:
+        print(f"Warning: Failed to import NeuralNetworkClassifier: {e}")
+        NeuralNetworkClassifier = None
+
+# Observables for EstimatorQNN
+try:
+    from qiskit.quantum_info import SparsePauliOp
+except Exception as e:
+    print(f"Warning: Failed to import SparsePauliOp: {e}")
+    SparsePauliOp = None
 
 # Circuit-based feature vectors (updated for Qiskit 2.0+)
 try:
@@ -314,6 +337,11 @@ class MedicalImageDataLoader:
             X_test = X_test[mask_test]
             y_test = y_test[mask_test]
 
+            # Map labels to {0,1} to satisfy QML expectations and avoid ambiguity
+            class_to_bin = {classes_keep[0]: 0, classes_keep[1]: 1}
+            y_train = np.array([class_to_bin[int(lbl)] for lbl in y_train], dtype=int).reshape(-1)
+            y_test = np.array([class_to_bin[int(lbl)] for lbl in y_test], dtype=int).reshape(-1)
+
             # Standardize features before PCA
             scaler = StandardScaler()
             X_train_scaled = scaler.fit_transform(X_train)
@@ -491,7 +519,11 @@ class QuantumModels:
 
         circuit_lib = QuantumCircuitLibrary()
         try:
-            feature_maps = circuit_lib.create_feature_maps(self.n_features, reps)
+            # Lower reps for high qubit counts to avoid sampler failures
+            reps_eff = 1 if (self.n_features >= 12 and reps > 1) else reps
+            if reps_eff != reps:
+                logging.info(f"High qubit count ({self.n_features}); lowering feature map reps from {reps} to {reps_eff}")
+            feature_maps = circuit_lib.create_feature_maps(self.n_features, reps_eff)
             feature_map = feature_maps.get(feature_map_type, feature_maps['ZZFeatureMap'])
         except Exception as e:
             logging.warning(f'Failed to create feature map ({e}); skipping QSVC')
@@ -551,6 +583,9 @@ class QuantumModels:
             return None
 
         try:
+            # Ensure labels are 1D integer numpy array as many VQC implementations expect .shape
+            y_train = np.asarray(y_train, dtype=int).reshape(-1)
+
             circuit_lib = QuantumCircuitLibrary()
             feature_map = circuit_lib.create_feature_maps(self.n_features, reps=2)['ZZFeatureMap']
             ansatzes = circuit_lib.create_ansatzes(self.n_features, reps)
@@ -563,25 +598,128 @@ class QuantumModels:
             }
             optimizer = optimizers.get(optimizer_type, COBYLA(maxiter=100))
 
-            # VQC constructor (compatible with Qiskit 1.x and 2.x)
+            # Prefer Qiskit 2.x sampler path if available
+            vqc = None
+            sampler_for_vqc = None
             try:
-                # Try Qiskit 1.x style first (using quantum_instance)
-                vqc = VQC(feature_map=feature_map, ansatz=ansatz, optimizer=optimizer, quantum_instance=self.sampler)
-            except TypeError:
-                # Try Qiskit 2.x style (using sampler)
+                from qiskit.primitives import Sampler as _Sampler
+                sampler_for_vqc = _Sampler()
+            except Exception:
+                sampler_for_vqc = None
+
+            if sampler_for_vqc is not None:
                 try:
-                    vqc = VQC(feature_map=feature_map, ansatz=ansatz, optimizer=optimizer, sampler=self.sampler)
+                    vqc = VQC(feature_map=feature_map, ansatz=ansatz, optimizer=optimizer, sampler=sampler_for_vqc)
                 except Exception as e:
                     logging.warning(f'VQC construction failed with sampler: {e}')
-                    return None
-            except Exception as e:
-                logging.warning(f'VQC construction failed with quantum_instance: {e}')
+                    vqc = None
+
+            # Fallback to legacy quantum_instance path with proper QuantumInstance wrapper
+            qi_cls = globals().get('QuantumInstance', None)
+            if vqc is None and (qi_cls is not None) and AerSimulator is not None:
+                try:
+                    backend = AerSimulator()
+                    qi = qi_cls(backend=backend)
+                    vqc = VQC(feature_map=feature_map, ansatz=ansatz, optimizer=optimizer, quantum_instance=qi)
+                except Exception as e:
+                    logging.warning(f'VQC construction failed with QuantumInstance: {e}')
+                    vqc = None
+
+            if vqc is None:
                 return None
+
             vqc.fit(X_train, y_train)
             return vqc
         except Exception as e:
             logging.warning(f'VQC training failed or is unsupported: {e}')
-            return None
+            # Fallback: EstimatorQNN (multiple API variants) + NeuralNetworkClassifier
+            try:
+                if NeuralNetworkClassifier is None:
+                    return None
+
+                # Build combined circuit
+                n_qubits = self.n_features
+                qc = QuantumCircuit(n_qubits)
+                qc.compose(feature_map, inplace=True)
+                qc.compose(ansatz, inplace=True)
+
+                # Prefer EstimatorQNN if available and supports our API
+                if EstimatorQNN is not None and SparsePauliOp is not None:
+                    pauli_str = 'Z' + 'I' * (n_qubits - 1)
+                    observable = SparsePauliOp.from_list([(pauli_str, 1.0)])
+
+                    estimator_kw = {}
+                    try:
+                        if Estimator is not None:
+                            estimator_kw = {'estimator': Estimator()}
+                    except Exception:
+                        estimator_kw = {}
+
+                    qnn = None
+                    # Try 'observables' (newer API) — many versions expect a list
+                    try:
+                        qnn = EstimatorQNN(
+                            circuit=qc,
+                            observables=[observable],
+                            input_params=feature_map.parameters,
+                            weight_params=ansatz.parameters,
+                            **estimator_kw
+                        )
+                    except TypeError:
+                        # Try older API with 'observable'
+                        try:
+                            qnn = EstimatorQNN(
+                                circuit=qc,
+                                observable=observable,
+                                input_params=feature_map.parameters,
+                                weight_params=ansatz.parameters,
+                            )
+                        except Exception:
+                            qnn = None
+
+                    if qnn is not None:
+                        clf_optimizer = COBYLA(maxiter=100) if optimizer_type == 'COBYLA' else (
+                            SPSA(maxiter=100) if optimizer_type == 'SPSA' else L_BFGS_B(maxiter=100)
+                        )
+                        classifier = NeuralNetworkClassifier(neural_network=qnn, optimizer=clf_optimizer)
+                        classifier.fit(X_train, y_train)
+                        return classifier
+
+                # Final fallback: SamplerQNN with parity interpret
+                if SamplerQNN is not None:
+                    def parity(x):
+                        return sum(x) % 2
+
+                    try:
+                        qnn = SamplerQNN(
+                            circuit=qc,
+                            input_params=feature_map.parameters,
+                            weight_params=ansatz.parameters,
+                            interpret=parity,
+                            output_shape=2,
+                            quantum_instance=self.sampler,
+                        )
+                    except TypeError:
+                        qnn = SamplerQNN(
+                            circuit=qc,
+                            input_params=feature_map.parameters,
+                            weight_params=ansatz.parameters,
+                            interpret=parity,
+                            output_shape=2,
+                            sampler=self.sampler,
+                        )
+
+                    clf_optimizer = COBYLA(maxiter=100) if optimizer_type == 'COBYLA' else (
+                        SPSA(maxiter=100) if optimizer_type == 'SPSA' else L_BFGS_B(maxiter=100)
+                    )
+                    classifier = NeuralNetworkClassifier(neural_network=qnn, optimizer=clf_optimizer)
+                    classifier.fit(X_train, y_train)
+                    return classifier
+
+                return None
+            except Exception as e2:
+                logging.warning(f'Fallback EstimatorQNN training failed: {e2}')
+                return None
 
     def create_hybrid_qnn(self, n_inputs, n_qubits):
         """Create a hybrid quantum-classical neural network (SamplerQNN)"""
@@ -1020,7 +1158,9 @@ class VisualizationEngine:
         out = os.path.join('pca_analysis.png')
         plt.savefig(out, dpi=300, bbox_inches='tight')
         logging.info(f'Saved PCA plot to {out}')
-        plt.show()
+        if SHOW_PLOTS:
+            plt.show()
+        plt.close(fig)
 
     @staticmethod
     def plot_noise_analysis(results):
@@ -1042,8 +1182,8 @@ class VisualizationEngine:
         base_qsvc = results['qsvc_accuracy'][0] if len(results['qsvc_accuracy'])>0 and not np.isnan(results['qsvc_accuracy'][0]) else np.nan
         base_vqc = results['vqc_accuracy'][0] if len(results['vqc_accuracy'])>0 and not np.isnan(results['vqc_accuracy'][0]) else np.nan
 
-        qsvc_degradation = [((base_qsvc - acc) / base_qsvc * 100) if base_qsvc and not np.isnan(base_qsvc) and not np.isnan(acc) else np.nan for acc in results['qsvc_accuracy']]
-        vqc_degradation = [((base_vqc - acc) / base_vqc * 100) if base_vqc and not np.isnan(base_vqc) and not np.isnan(acc) else np.nan for acc in results['vqc_accuracy']]
+        qsvc_degradation = [((base_qsvc - acc) / base_qsvc * 100) if (not np.isnan(base_qsvc)) and (not np.isnan(acc)) else np.nan for acc in results['qsvc_accuracy']]
+        vqc_degradation = [((base_vqc - acc) / base_vqc * 100) if (not np.isnan(base_vqc)) and (not np.isnan(acc)) else np.nan for acc in results['vqc_accuracy']]
 
         axes[1].plot(results['noise_level'], qsvc_degradation, 'o-', label='QSVC', linewidth=2, markersize=8)
         axes[1].plot(results['noise_level'], vqc_degradation, 's-', label='VQC', linewidth=2, markersize=8)
@@ -1057,7 +1197,9 @@ class VisualizationEngine:
         out = os.path.join('noise_analysis.png')
         plt.savefig(out, dpi=300, bbox_inches='tight')
         logging.info(f'Saved noise plot to {out}')
-        plt.show()
+        if SHOW_PLOTS:
+            plt.show()
+        plt.close(fig)
 
     @staticmethod
     def plot_barren_plateau(results):
@@ -1086,7 +1228,9 @@ class VisualizationEngine:
         out = os.path.join('barren_plateau_analysis.png')
         plt.savefig(out, dpi=300, bbox_inches='tight')
         logging.info(f'Saved barren plateau plot to {out}')
-        plt.show()
+        if SHOW_PLOTS:
+            plt.show()
+        plt.close(fig)
 
     @staticmethod
     def plot_comprehensive_comparison(results):
@@ -1162,7 +1306,9 @@ class VisualizationEngine:
         out = os.path.join('comprehensive_comparison.png')
         plt.savefig(out, dpi=300, bbox_inches='tight')
         logging.info(f'Saved comprehensive comparison plot to {out}')
-        plt.show()
+        if SHOW_PLOTS:
+            plt.show()
+        plt.close(fig)
 
     @staticmethod
     def plot_feature_map_comparison(results):
@@ -1209,7 +1355,9 @@ class VisualizationEngine:
         out = os.path.join('feature_map_comparison.png')
         plt.savefig(out, dpi=300, bbox_inches='tight')
         logging.info(f'Saved feature map comparison to {out}')
-        plt.show()
+        if SHOW_PLOTS:
+            plt.show()
+        plt.close(fig)
 
 # ================== PART 8: MAIN EXECUTION SCRIPT ==================
 
